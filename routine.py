@@ -26,6 +26,8 @@ from email import encoders
 from PIL import Image
 import glob
 
+# coucou
+
 profile = os.getenv("APP_PROFILE", "dev")
 port = int(os.getenv("PORT", 8000))  # port injecté par le shell
 
