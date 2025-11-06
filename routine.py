@@ -7,23 +7,83 @@ from flask import Flask, render_template, request, redirect, url_for
 from flask_cors import CORS
 import re
 import os
-
+import sys
+from configuration import config
+from logger_config import setup_logging
+import logging
+import signal
+import atexit
+import socket
+import py_eureka_client.eureka_client as eureka_client
+from werkzeug.middleware.proxy_fix import ProxyFix
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
 from email import encoders
 
+
 from PIL import Image
 import glob
 
+profile = os.getenv("APP_PROFILE", "dev")
+port = int(os.getenv("PORT", 8000))  # port injecté par le shell
+
+def get_host_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(('8.8.8.8', 80))
+        ip = s.getsockname()[0]
+    except Exception:
+        ip = '127.0.0.1'
+    finally:
+        s.close()
+    return ip
+
+def shutdown_handler(*args):
+    print("Unregistering from Eureka...")
+    try:
+        asyncio.get_event_loop().create_task(eureka_client.stop_async())
+        print("Unregistered from Eureka...")
+    except Exception as e:
+        print(f"⚠️ Eureka stop error: {e}")
+
+def signal_handler(sig, frame):
+    shutdown_handler()
+    sys.exit(0)
+
+if profile == "prod":
+    instance_ip = get_host_ip()
+    eureka_client.init(
+        eureka_server=config.EUREKA_SERVER,
+        app_name=config.PATH_NAME,
+        instance_host=instance_ip,
+        instance_port=port,
+        should_register=True
+    )
+
+    atexit.register(shutdown_handler)
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+
 app = Flask(__name__)
+app.config['APPLICATION_ROOT'] = '/' + config.PATH_NAME
 CORS(app)
+
+log_path = f"{config.SERVICE_FOLDER}/logs/app.log"
+setup_logging(log_path, debug=config.DEBUG)
+logger = logging.getLogger(__name__)
+
+logger.info("Test log.")
+logger.info(log_path)
+
+
+app.wsgi_app = ProxyFix(app.wsgi_app, x_prefix=1)
 
 app.config["IMAGE_UPLOADS"] = "./static/Photos"
 
 #destinataires = ['sebastien.benahmed@irap.omp.eu', 'Matthieu.Sylvander@irap.omp.eu', 'Marie.Calvet@irap.omp.eu', 'fgrimaud@irap.omp.eu', 'Helene.pauchet@irap.omp.eu', 'jean.letort@irap.omp.eu']
-destinataires = ['sebastien.benahmed@irap.omp.eu']
+destinataires = ['sebastien.benahmed@irap.omp.eu', 'thomas.romuald@obs-mip.fr']
 
 def icone(sta, fic):
     # fonction qui transforme les images en icones
@@ -56,13 +116,12 @@ for sta in  lStations.liste:
 @app.route('/')
 @app.route('/index.html/')
 def listeStations():
-    return render_template('index.html', lStations = lStations, station = station, time = time)
+    return render_template('index.html', lStations = lStations, station = station, time = time, profile=profile, path_name=config.PATH_NAME)
 
 
 @app.route('/majStation.html', methods=['GET', 'POST'])
 def majStation():
     if request.method == 'POST':
-
         ### Après validation
         # mise à jour du fichier xml
         lst_cle = ""
@@ -70,35 +129,59 @@ def majStation():
             lst_cle = "%s <br/> %s --- %s" % (lst_cle, cle, request.form[cle])
         Evenement().nouveau(request.form)
         
-        # envoi de mail
-        htmlMail = render_template('mail_majStation.html',
-            stationID = request.form['stationID'],
-            dateDebut = request.form['debut'],
-            etat = request.form['etat'],
-            typeEvt = request.form['typeEvt'],
-            description = request.form['description']
+        htmlMail = render_template(
+            'mail_majStation.html',
+            stationID=request.form['stationID'],
+            dateDebut=request.form['debut'],
+            etat=request.form['etat'],
+            typeEvt=request.form['typeEvt'],
+            description=request.form['description']
         )
-        leMessage = MIMEMultipart ('alternative') # création d'un message
-        leMessage.attach(MIMEText(htmlMail, 'html', 'utf-8')) # ajout du contenu (texte plus images)
-        leMessage['From']    = "routine@irap.omp.eu"
-        leMessage['To']      = ','.join(destinataires)
-        leMessage['Subject'] = "PB nouveau probleme le %s a la station %s" % (request.form['debut'], request.form['stationID'])
+        leMessage = MIMEMultipart('alternative')  # création d'un message
+        leMessage.attach(MIMEText(htmlMail, 'html', 'utf-8'))  # ajout du contenu
+        leMessage['From'] = "routine@irap.omp.eu"
+        leMessage['To'] = ','.join(destinataires)
+        leMessage['Subject'] = "PB nouveau probleme le %s a la station %s" % (
+            request.form['debut'], request.form['stationID']
+        )
 
-        #leServeurSMTP = smtplib.SMTP('smtp.irap.omp.eu') # envoi du messge
-        leServeurSMTP = smtplib.SMTP('smtp.orange.fr') # envoi du messge
-        leServeurSMTP.sendmail('sebastien.benahmed@irap.omp.eu',
-            destinataires,
-            leMessage.as_string())
-        leServeurSMTP.quit()
+        if profile == "prod":
+            try:
+                logger.info("📧 Préparation du message...")
+                # envoi de mail
+
+                logger.info("📧 Connexion au serveur SMTP...")
+                # leServeurSMTP = smtplib.SMTP('smtp.irap.omp.eu')
+                leServeurSMTP = smtplib.SMTP('localhost', 25, timeout=10)
+                logger.info("📧 Connexion OK")
+
+                leServeurSMTP.sendmail(
+                    'sebastien.benahmed@irap.omp.eu',
+                    destinataires,
+                    leMessage.as_string()
+                )
+                logger.info("📧 Envoi terminé")
+
+                leServeurSMTP.quit()
+                logger.info("📧 Connexion SMTP fermée")
+
+            except Exception as e:
+                print("❌ Erreur lors de l'envoi de mail :", e)
+        else:
+            logger.info("✉️ Envoi de mail désactivé (PROFILE != prod)")
+            logger.info(leMessage.as_string())
+
 
         return redirect(url_for('listeStations'))
     else:
+        print("@app.route('/majStation.html'  methode GET")
         ### avant le remplissage du formulaire
         stationID = request.args['stationID']
         dateDebut = request.args['debut']
         idEvent = request.args['idEvt']
         connStation = station[stationID].etatActuel["connStation"]
-        return render_template('./majStation.html', stationID = stationID, dateDebut = dateDebut, idEvent = idEvent, connStation = connStation)
+        return render_template('./majStation.html', stationID = stationID, dateDebut = dateDebut, 
+        idEvent = idEvent, connStation = connStation, profile=profile, path_name=config.PATH_NAME)
 
 
 ###############################################################################
@@ -151,12 +234,12 @@ def CR_intervention():
 
             lFic = request.files.getlist('photos')
             for fic in lFic:
-                if fic.filename is '': break
+                if fic.filename == '': break
 
                 repPhotos = "%s/%s" % (app.config["IMAGE_UPLOADS"], request.form['station'])
                        
                 # renome les photos
-                if re.match(r"\d{8}_", fic.filename) is None:
+                if re.match(r"\d{8}_", fic.filename) == None:
                     dateFic = re.sub(r"(\d{4})\.(\d{2})\.(\d{2})", r"\1\2\3_", request.form['date'])
                     nomPhoto = "%s%s" % (dateFic, fic.filename)
                 else:
@@ -195,7 +278,7 @@ def CR_intervention():
         leMessage['Subject'] = "CR de l'intervention de %s le %s pour %s" % (request.form['nomIntervenant'], request.form['date'], request.form['station'])
 
         #leServeurSMTP = smtplib.SMTP('smtp.irap.omp.eu') # envoi du messge
-        leServeurSMTP = smtplib.SMTP('smtp.orange.fr') # envoi du messge
+        leServeurSMTP = smtplib.SMTP('localhost', 25, timeout=10) # envoi du messge
         leServeurSMTP.sendmail('sebastien.benahmed@irap.omp.eu',
             destinataires,
             leMessage.as_string())
@@ -284,15 +367,19 @@ def listePhotos():
 ###### carte des stations et maintenance
 
 @app.route('/carteStations.html')
-def maintenance():
+def carteStations():
 
     return render_template('carteStations.html')
+
+
+
+
 
 
 @app.route('/renass96.html')
 def pwd():
     #return render_template('pwd.html')
-    return render_template('renass96.html')
+    return render_template('renass96.html', profile=profile, path_name=config.PATH_NAME)
 
 
 if __name__ == "__main__":
